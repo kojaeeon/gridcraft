@@ -112,6 +112,19 @@ fn ods_repeats_merges_sheet_names_and_empty_tail_remain_sparse() {
 }
 
 #[test]
+fn ods_tables_are_the_only_sheets_with_unique_valid_names() {
+    let cell = r#"<table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row>"#;
+    let bytes = ods(&format!(
+        r#"<table:table table:name="Data">{cell}</table:table><table:table table:name="data">{cell}</table:table><table:table table:name="a/b">{cell}</table:table>"#
+    ));
+    let (wb, report) = read_ods(&bytes).unwrap();
+    let names: Vec<&str> = wb.sheets.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Data", "data (2)", "ab"]);
+    assert!(wb.sheets.iter().all(|s| s.value(CellRef::new(0, 0)) == Value::Number(1.0)));
+    assert!(report.warnings.iter().any(|w| w.contains("renamed")));
+}
+
+#[test]
 fn ods_dates_and_durations_use_formats_and_unsupported_values_stay_text() {
     let bytes = row(r#"
         <table:table-cell office:value-type="date" office:date-value="1900-02-28"/>
@@ -158,8 +171,8 @@ fn ods_rejects_bad_packages_encryption_and_truncated_xml() {
     for mime in [b"application/zip".as_slice(), b"application/vnd.oasis.opendocument.spreadsheet "] {
         assert!(read_ods(&make_zip(&[("mimetype", mime), ("content.xml", xml.as_bytes())])).is_err());
     }
-    let encrypted =
-        br#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:encryption-data/></manifest:manifest>"#;
+    // As LibreOffice writes it: the encryption data belongs to the encrypted file's entry.
+    let encrypted = br#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"><manifest:encryption-data manifest:checksum-type="SHA1/1K" manifest:checksum="AAAA"/></manifest:file-entry></manifest:manifest>"#;
     assert!(
         read_ods(&make_zip(&[("mimetype", MIME), ("META-INF/manifest.xml", encrypted), ("content.xml", xml.as_bytes())]))
             .unwrap_err()
@@ -285,7 +298,7 @@ fn written_ods_has_independent_spreadsheet_data_and_ignores_a_stale_snapshot() {
     assert_eq!(sniff(&bytes), Format::Ods);
     let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
     let first = zip.by_index(0).unwrap();
-    assert_eq!(first.name(), "mimetype");
+    assert_eq!(first.name().unwrap(), "mimetype");
     assert_eq!(first.compression(), zip::CompressionMethod::Stored);
     drop(first);
     let mut package = crate::package::Package::open(&bytes).unwrap();
@@ -306,4 +319,19 @@ fn written_ods_has_independent_spreadsheet_data_and_ignores_a_stale_snapshot() {
     assert_eq!(sh.value(CellRef::new(2, 5)), text("  한글\t<&>\n "));
     assert_eq!(sh.value(CellRef::new(999_999, 10_000)), Value::Bool(true));
     assert_eq!(sh.merges, [merged]);
+}
+
+/// A matching private workbook must not bypass the shared importer's encryption refusal.
+#[test]
+fn ods_private_workbook_does_not_bypass_encryption_refusal() {
+    let wb = gridcraft_model::Workbook::new();
+    let bytes = crate::write_ods(&wb, write_xlsx(&wb).unwrap()).unwrap();
+    assert!(read_ods(&bytes).unwrap().1.warnings.is_empty());
+    let mut package = crate::package::Package::open(&bytes).unwrap();
+    let xml = package.read("content.xml").unwrap().unwrap();
+    let snapshot = package.read("GridCraft/workbook.bin").unwrap().unwrap();
+    let manifest = br#"<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"><manifest:encryption-data manifest:checksum-type="SHA1/1K" manifest:checksum="AAAA"/></manifest:file-entry></manifest:manifest>"#;
+    let encrypted =
+        make_zip(&[("mimetype", MIME), ("META-INF/manifest.xml", manifest), ("content.xml", &xml), ("GridCraft/workbook.bin", &snapshot)]);
+    assert!(read_ods(&encrypted).unwrap_err().to_string().contains("encrypted"));
 }
